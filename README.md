@@ -1,5 +1,7 @@
 # Opera Proxy для OpenWrt — порт на Safe Rust
 
+[![Downloads](https://img.shields.io/github/downloads/pintortiedt926-cyber/openwrt-opera-proxy-rust/total?label=Downloads&color=green)](https://github.com/pintortiedt926-cyber/openwrt-opera-proxy-rust/releases)
+
 Лёгкий клиент **Opera Proxy** (HTTP / HTTPS CONNECT / SOCKS5), переписанный с Go на **Safe Rust** специально для роутеров OpenWrt с ограниченной оперативной и flash-памятью.
 
 Полностью совместим с существующей конфигурацией UCI (`/etc/config/opera-proxy`), init-скриптом `procd` (`/etc/init.d/opera-proxy`), многоинстансным запуском и веб-интерфейсом **`luci-app-opera-proxy`**.
