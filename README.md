@@ -50,7 +50,7 @@
 
 ## Установка на роутер
 
-Готовые проверенные пакеты и контрольные суммы лежат в папке [`releases/v1.32.0-rust/`](releases/v1.32.0-rust/) ([`SHA256SUMS.txt`](releases/v1.32.0-rust/SHA256SUMS.txt)).
+Готовые проверенные пакеты и контрольные суммы лежат в папке [`releases/v1.33.0-rust/`](releases/v1.33.0-rust/) ([`SHA256SUMS.txt`](releases/v1.33.0-rust/SHA256SUMS.txt)).
 
 Скопируйте нужный пакет `opera-proxy` (под вашу архитектуру и версию OpenWrt) и пакет `luci-app-opera-proxy` в `/tmp` на роутере.
 
@@ -74,7 +74,7 @@ apk add --allow-untrusted /tmp/opera-proxy-*.apk /tmp/luci-app-opera-proxy-*.apk
 Проверка версии установленного бинарника:
 ```sh
 opera-proxy -version
-# v1.32.0-rust
+# v1.33.0-rust
 ```
 
 ---

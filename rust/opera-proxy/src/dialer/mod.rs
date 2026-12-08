@@ -5,9 +5,9 @@ use std::io::{self, BufRead, BufReader};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use bytes::Bytes;
@@ -25,6 +25,8 @@ use crate::cli::{parse_csv_arg, ServerSelection};
 use crate::resolver::{build_tls_client_config, format_host_port, FastResolver};
 
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_FAILOVER_COOLDOWN: Duration = Duration::from_secs(60);
 const CONNECT_RESP_MAX_HEADER_BYTES: usize = 16 * 1024;
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -216,6 +218,7 @@ pub struct HttpProxyDialer {
     auth: Option<AuthCallback>,
     roots: Arc<RootCertStore>,
     next: Arc<dyn ContextDialer>,
+    connect_timeout: Duration,
 }
 
 impl HttpProxyDialer {
@@ -234,7 +237,13 @@ impl HttpProxyDialer {
             auth,
             roots,
             next,
+            connect_timeout: UPSTREAM_CONNECT_TIMEOUT,
         }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
     }
 }
 
@@ -246,69 +255,315 @@ impl ContextDialer for HttpProxyDialer {
         let auth = self.auth.clone();
         let roots = self.roots.clone();
         let next = self.next.clone();
+        let connect_timeout = self.connect_timeout;
 
         Box::pin(async move {
-            let mut conn: BoxStream = next.dial(proxy_addr.clone()).await?;
+            let setup_addr = proxy_addr.clone();
+            tokio::time::timeout(connect_timeout, async move {
+                let mut conn: BoxStream = next.dial(proxy_addr.clone()).await?;
 
-            if !tls_server_name.is_empty() {
-                let send_sni = !fake_sni.is_empty();
-                let tls_cfg = build_tls_client_config(
-                    roots,
-                    Some(&tls_server_name),
-                    send_sni,
-                    vec![b"http/1.1".to_vec()],
-                )
-                .map_err(io::Error::other)?;
-                let hello_name = if send_sni {
-                    fake_sni.clone()
-                } else {
-                    tls_server_name.clone()
-                };
-                let server_name = ServerName::try_from(hello_name).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid TLS server name: {}", e),
+                if !tls_server_name.is_empty() {
+                    let send_sni = !fake_sni.is_empty();
+                    let tls_cfg = build_tls_client_config(
+                        roots,
+                        Some(&tls_server_name),
+                        send_sni,
+                        vec![b"http/1.1".to_vec()],
                     )
-                })?;
-                let tls = TlsConnector::from(tls_cfg)
-                    .connect(server_name, conn)
-                    .await?;
-                conn = Box::pin(tls);
-            }
+                    .map_err(io::Error::other)?;
+                    let hello_name = if send_sni {
+                        fake_sni.clone()
+                    } else {
+                        tls_server_name.clone()
+                    };
+                    let server_name = ServerName::try_from(hello_name).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid TLS server name: {}", e),
+                        )
+                    })?;
+                    let tls = TlsConnector::from(tls_cfg)
+                        .connect(server_name, conn)
+                        .await?;
+                    conn = Box::pin(tls);
+                }
 
-            let mut req_buf = format!(
-                "CONNECT {} HTTP/1.1\r\nHost: {}\r\n",
-                target_address, target_address
-            );
-            if let Some(auth_cb) = auth {
-                let header_val = auth_cb().map_err(io::Error::other)?;
-                req_buf.push_str("Proxy-Authorization: ");
-                req_buf.push_str(&header_val);
+                let mut req_buf = format!(
+                    "CONNECT {} HTTP/1.1\r\nHost: {}\r\n",
+                    target_address, target_address
+                );
+                if let Some(auth_cb) = auth {
+                    let header_val = auth_cb().map_err(io::Error::other)?;
+                    req_buf.push_str("Proxy-Authorization: ");
+                    req_buf.push_str(&header_val);
+                    req_buf.push_str("\r\n");
+                }
                 req_buf.push_str("\r\n");
-            }
-            req_buf.push_str("\r\n");
 
-            conn.write_all(req_buf.as_bytes()).await?;
-            conn.flush().await?;
+                conn.write_all(req_buf.as_bytes()).await?;
+                conn.flush().await?;
 
-            let (status_line, status_code, remainder) =
-                read_http_connect_response(&mut conn).await?;
-            if status_code != 200 {
-                return Err(io::Error::other(format!(
-                    "bad response from upstream proxy server: {}",
-                    status_line
-                )));
-            }
+                let (status_line, status_code, remainder) =
+                    read_http_connect_response(&mut conn).await?;
+                if status_code != 200 {
+                    return Err(io::Error::other(format!(
+                        "bad response from upstream proxy server: {}",
+                        status_line
+                    )));
+                }
 
-            if !remainder.is_empty() {
-                conn = Box::pin(PrefixStream::new(remainder, conn));
-            }
-            Ok(conn)
+                if !remainder.is_empty() {
+                    conn = Box::pin(PrefixStream::new(remainder, conn));
+                }
+                Ok(conn)
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "upstream proxy connect/TLS timeout after {:?} to {}",
+                        connect_timeout, setup_addr
+                    ),
+                )
+            })?
         })
     }
 
     fn endpoint_address(&self) -> Option<String> {
         Some(self.address.clone())
+    }
+}
+
+pub type FailoverCallback = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+struct EndpointSlot {
+    dialer: Arc<dyn ContextDialer>,
+    cooldown_until: Option<Instant>,
+}
+
+struct FailoverState {
+    endpoints: Vec<EndpointSlot>,
+    active_idx: usize,
+}
+
+struct FailoverInner {
+    state: Mutex<FailoverState>,
+    cooldown: Duration,
+    on_failover: Option<FailoverCallback>,
+}
+
+/// FailoverDialer maintains a pool of upstream Opera proxy dialers and transparently fails over
+/// to another healthy endpoint if the active endpoint times out, fails TLS, or returns upstream
+/// errors while a backup endpoint succeeds.
+#[derive(Clone)]
+pub struct FailoverDialer {
+    inner: Arc<FailoverInner>,
+}
+
+impl FailoverDialer {
+    pub fn new(
+        dialers: Vec<Arc<dyn ContextDialer>>,
+        on_failover: Option<FailoverCallback>,
+    ) -> Self {
+        Self::with_cooldown(dialers, DEFAULT_FAILOVER_COOLDOWN, on_failover)
+    }
+
+    pub fn with_cooldown(
+        dialers: Vec<Arc<dyn ContextDialer>>,
+        cooldown: Duration,
+        on_failover: Option<FailoverCallback>,
+    ) -> Self {
+        let endpoints = dialers
+            .into_iter()
+            .map(|dialer| EndpointSlot {
+                dialer,
+                cooldown_until: None,
+            })
+            .collect();
+        Self {
+            inner: Arc::new(FailoverInner {
+                state: Mutex::new(FailoverState {
+                    endpoints,
+                    active_idx: 0,
+                }),
+                cooldown,
+                on_failover,
+            }),
+        }
+    }
+
+    /// Replace the endpoint pool with a freshly discovered list while keeping the current active
+    /// endpoint preferred if it is still present and not on cooldown.
+    pub fn update_endpoints(&self, new_dialers: Vec<Arc<dyn ContextDialer>>) {
+        if new_dialers.is_empty() {
+            return;
+        }
+        let mut st = self.inner.state.lock().unwrap();
+        let current_addr = st
+            .endpoints
+            .get(st.active_idx)
+            .and_then(|slot| slot.dialer.endpoint_address());
+        let now = Instant::now();
+        let prev_cooldowns: HashSet<String> = st
+            .endpoints
+            .iter()
+            .filter(|slot| slot.cooldown_until.is_some_and(|until| until > now))
+            .filter_map(|slot| slot.dialer.endpoint_address())
+            .collect();
+
+        let mut new_slots: Vec<EndpointSlot> = new_dialers
+            .into_iter()
+            .map(|dialer| {
+                let on_cd = dialer
+                    .endpoint_address()
+                    .is_some_and(|a| prev_cooldowns.contains(&a));
+                EndpointSlot {
+                    dialer,
+                    cooldown_until: if on_cd {
+                        Some(now + self.inner.cooldown)
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect();
+
+        if new_slots.is_empty() {
+            return;
+        }
+        if new_slots.iter().all(|s| s.cooldown_until.is_some()) {
+            for s in &mut new_slots {
+                s.cooldown_until = None;
+            }
+        }
+
+        let new_active = current_addr
+            .as_deref()
+            .and_then(|addr| {
+                new_slots
+                    .iter()
+                    .position(|s| s.dialer.endpoint_address().as_deref() == Some(addr))
+            })
+            .filter(|&idx| new_slots[idx].cooldown_until.is_none())
+            .or_else(|| new_slots.iter().position(|s| s.cooldown_until.is_none()))
+            .unwrap_or(0);
+
+        st.endpoints = new_slots;
+        st.active_idx = new_active;
+    }
+
+    fn candidate_order(&self) -> Vec<(Option<String>, Arc<dyn ContextDialer>)> {
+        let st = self.inner.state.lock().unwrap();
+        let len = st.endpoints.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let start = st.active_idx % len;
+        let mut healthy = Vec::with_capacity(len);
+        let mut cooled = Vec::new();
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let slot = &st.endpoints[idx];
+            let entry = (slot.dialer.endpoint_address(), slot.dialer.clone());
+            if slot.cooldown_until.is_some_and(|until| until > now) {
+                cooled.push(entry);
+            } else {
+                healthy.push(entry);
+            }
+        }
+        healthy.extend(cooled);
+        healthy
+    }
+}
+
+impl ContextDialer for FailoverDialer {
+    fn dial(&self, target_address: String) -> DialFuture {
+        let inner = self.inner.clone();
+        let candidates = self.candidate_order();
+        if candidates.is_empty() {
+            return Box::pin(async move {
+                Err(io::Error::other("no upstream proxy endpoints configured"))
+            });
+        }
+
+        Box::pin(async move {
+            let mut failed: Vec<(Option<String>, String)> = Vec::new();
+            let mut first_err: Option<io::Error> = None;
+
+            for (pos, (addr_opt, dialer)) in candidates.into_iter().enumerate() {
+                match dialer.dial(target_address.clone()).await {
+                    Ok(stream) => {
+                        if pos > 0 {
+                            let new_addr_label =
+                                addr_opt.as_deref().unwrap_or("backup").to_string();
+                            let (first_failed_label, first_err_msg) = failed
+                                .first()
+                                .map(|(a, e)| (a.as_deref().unwrap_or("primary"), e.as_str()))
+                                .unwrap_or(("primary", "upstream error"));
+                            let should_notify = {
+                                let mut st = inner.state.lock().unwrap();
+                                let now = Instant::now();
+                                for (f_addr, _) in &failed {
+                                    if let Some(fa) = f_addr.as_deref() {
+                                        if let Some(slot) = st.endpoints.iter_mut().find(|s| {
+                                            s.dialer.endpoint_address().as_deref() == Some(fa)
+                                        }) {
+                                            slot.cooldown_until = Some(now + inner.cooldown);
+                                        }
+                                    }
+                                }
+                                let mut switched = false;
+                                if let Some(na) = addr_opt.as_deref() {
+                                    if let Some(new_idx) = st.endpoints.iter().position(|s| {
+                                        s.dialer.endpoint_address().as_deref() == Some(na)
+                                    }) {
+                                        if st.active_idx != new_idx {
+                                            st.active_idx = new_idx;
+                                            switched = true;
+                                        }
+                                        st.endpoints[new_idx].cooldown_until = None;
+                                    }
+                                }
+                                switched
+                            };
+                            if should_notify {
+                                if let Some(cb) = &inner.on_failover {
+                                    cb(first_failed_label, &new_addr_label, first_err_msg);
+                                }
+                            }
+                        } else if let Some(addr) = addr_opt.as_deref() {
+                            let mut st = inner.state.lock().unwrap();
+                            if let Some(slot) = st
+                                .endpoints
+                                .iter_mut()
+                                .find(|s| s.dialer.endpoint_address().as_deref() == Some(addr))
+                            {
+                                slot.cooldown_until = None;
+                            }
+                        }
+                        return Ok(stream);
+                    }
+                    Err(e) => {
+                        failed.push((addr_opt, e.to_string()));
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+
+            Err(first_err
+                .unwrap_or_else(|| io::Error::other("all upstream proxy endpoints failed")))
+        })
+    }
+
+    fn endpoint_address(&self) -> Option<String> {
+        let st = self.inner.state.lock().unwrap();
+        st.endpoints
+            .get(st.active_idx)
+            .and_then(|s| s.dialer.endpoint_address())
     }
 }
 
@@ -1231,5 +1486,134 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_file(&file);
+    }
+
+    struct MockEndpointDialer {
+        addr: String,
+        fail: Mutex<bool>,
+        calls: Mutex<usize>,
+    }
+
+    impl MockEndpointDialer {
+        fn new(addr: &str, fail: bool) -> Self {
+            Self {
+                addr: addr.to_string(),
+                fail: Mutex::new(fail),
+                calls: Mutex::new(0),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    impl ContextDialer for MockEndpointDialer {
+        fn dial(&self, _address: String) -> DialFuture {
+            *self.calls.lock().unwrap() += 1;
+            let fail = *self.fail.lock().unwrap();
+            let addr = self.addr.clone();
+            Box::pin(async move {
+                if fail {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("simulated timeout on {}", addr),
+                    ))
+                } else {
+                    let (a, _b) = tokio::io::duplex(64);
+                    Ok(Box::pin(a) as BoxStream)
+                }
+            })
+        }
+
+        fn endpoint_address(&self) -> Option<String> {
+            Some(self.addr.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failover_dialer_switches_and_cools_down_broken_endpoint() {
+        let bad = Arc::new(MockEndpointDialer::new("10.0.0.1:443", true));
+        let good = Arc::new(MockEndpointDialer::new("10.0.0.2:443", false));
+        let events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = events.clone();
+        let cb: FailoverCallback = Arc::new(move |from, to, _err| {
+            ev_clone
+                .lock()
+                .unwrap()
+                .push((from.to_string(), to.to_string()));
+        });
+
+        let fo = FailoverDialer::with_cooldown(
+            vec![bad.clone(), good.clone()],
+            Duration::from_secs(60),
+            Some(cb),
+        );
+        assert_eq!(fo.endpoint_address().as_deref(), Some("10.0.0.1:443"));
+
+        // First call tries bad, immediately fails over to good within the same request.
+        fo.dial("google.com:443".to_string()).await.unwrap();
+        assert_eq!(bad.call_count(), 1);
+        assert_eq!(good.call_count(), 1);
+        assert_eq!(fo.endpoint_address().as_deref(), Some("10.0.0.2:443"));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![("10.0.0.1:443".to_string(), "10.0.0.2:443".to_string())]
+        );
+
+        // Second call goes straight to healthy backup without hitting cooled-down bad endpoint.
+        fo.dial("google.com:443".to_string()).await.unwrap();
+        assert_eq!(bad.call_count(), 1);
+        assert_eq!(good.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_failover_dialer_update_endpoints_preserves_healthy_active() {
+        let ep1 = Arc::new(MockEndpointDialer::new("10.0.0.1:443", true));
+        let ep2 = Arc::new(MockEndpointDialer::new("10.0.0.2:443", false));
+        let fo = FailoverDialer::with_cooldown(
+            vec![ep1.clone(), ep2.clone()],
+            Duration::from_secs(60),
+            None,
+        );
+        fo.dial("example.com:443".to_string()).await.unwrap();
+        assert_eq!(fo.endpoint_address().as_deref(), Some("10.0.0.2:443"));
+
+        let ep1_new = Arc::new(MockEndpointDialer::new("10.0.0.1:443", false));
+        let ep2_new = Arc::new(MockEndpointDialer::new("10.0.0.2:443", false));
+        let ep3_new = Arc::new(MockEndpointDialer::new("10.0.0.3:443", false));
+        fo.update_endpoints(vec![ep1_new, ep2_new, ep3_new]);
+        assert_eq!(fo.endpoint_address().as_deref(), Some("10.0.0.2:443"));
+    }
+
+    #[tokio::test]
+    async fn test_http_proxy_dialer_times_out_on_stalled_upstream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept TCP and hold it open without responding (simulating DPI blackhole).
+        let _server = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let roots = crate::resolver::build_root_store("").unwrap();
+        let direct = Arc::new(DirectDialer::default());
+        let dialer = HttpProxyDialer::new(
+            addr.to_string(),
+            "eu0.sec-tunnel.com".to_string(),
+            String::new(),
+            None,
+            roots,
+            direct,
+        )
+        .with_timeout(Duration::from_millis(150));
+
+        let err = dialer
+            .dial("google.com:443".to_string())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

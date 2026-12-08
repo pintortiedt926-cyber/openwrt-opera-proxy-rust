@@ -251,7 +251,7 @@ struct DigestChallenge {
     nc: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct SeClientState {
     subscriber_email: String,
     subscriber_password: String,
@@ -261,6 +261,8 @@ struct SeClientState {
     device_password: String,
     cookies: BTreeMap<String, String>,
     digest: Option<DigestChallenge>,
+    use_parent_sni: bool,
+    fallback_dialer: Option<Arc<dyn ContextDialer>>,
 }
 
 pub struct SeClient {
@@ -309,6 +311,11 @@ impl SeClient {
     pub fn reset_cookies(&self) {
         let mut st = self.state.lock().unwrap();
         st.cookies.clear();
+    }
+
+    /// Attach a fallback dialer (such as the active Opera proxy tunnel) used if direct API calls fail.
+    pub fn set_fallback_dialer(&self, dialer: Arc<dyn ContextDialer>) {
+        self.state.lock().unwrap().fallback_dialer = Some(dialer);
     }
 
     pub async fn anon_register(&self, timeout: Duration) -> Result<(), String> {
@@ -474,7 +481,7 @@ impl SeClient {
         params: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<T, String> {
-        tokio::time::timeout(timeout, self.rpc_call_inner(endpoint, params))
+        tokio::time::timeout(timeout, self.rpc_call_inner(endpoint, params, timeout))
             .await
             .map_err(|_| format!("API call timeout after {:?} for {}", timeout, endpoint))?
     }
@@ -483,6 +490,7 @@ impl SeClient {
         &self,
         endpoint: &str,
         params: &[(&str, &str)],
+        call_timeout: Duration,
     ) -> Result<T, String> {
         let parsed = Url::parse(endpoint).map_err(|e| format!("invalid endpoint URL: {}", e))?;
         let body_str = {
@@ -514,7 +522,13 @@ impl SeClient {
         };
 
         let (status, www_auth, resp_body) = self
-            .send_http_post(&parsed, &path_and_query, &body_str, initial_auth.as_deref())
+            .send_http_post(
+                &parsed,
+                &path_and_query,
+                &body_str,
+                initial_auth.as_deref(),
+                call_timeout,
+            )
             .await?;
 
         let final_body = if status == StatusCode::UNAUTHORIZED {
@@ -533,7 +547,13 @@ impl SeClient {
                 self.state.lock().unwrap().digest = Some(challenge);
             }
             let (status2, _www2, body2) = self
-                .send_http_post(&parsed, &path_and_query, &body_str, Some(&auth_header))
+                .send_http_post(
+                    &parsed,
+                    &path_and_query,
+                    &body_str,
+                    Some(&auth_header),
+                    call_timeout,
+                )
                 .await?;
             if status2 != StatusCode::OK {
                 return Err(format!("bad http status: {}", status2));
@@ -555,6 +575,7 @@ impl SeClient {
         path_and_query: &str,
         body_str: &str,
         authorization: Option<&str>,
+        call_timeout: Duration,
     ) -> Result<(StatusCode, Option<String>, Vec<u8>), String> {
         let use_tls = url.scheme().eq_ignore_ascii_case("https");
         let host = url
@@ -562,19 +583,172 @@ impl SeClient {
             .ok_or_else(|| "API URL missing host".to_string())?
             .trim_matches(|c| c == '[' || c == ']')
             .to_string();
-        let port = url.port().unwrap_or(if use_tls { 443 } else { 80 });
-        let dial_addr = format_host_port(&host, port);
 
-        let conn = self
-            .dialer
-            .dial(dial_addr)
-            .await
-            .map_err(|e| format!("API dial failed: {}", e))?;
+        let (prefer_parent, fallback_dialer) = {
+            let st = self.state.lock().unwrap();
+            (st.use_parent_sni, st.fallback_dialer.clone())
+        };
+
+        if !use_tls {
+            return self
+                .send_http_post_once(
+                    &self.dialer,
+                    url,
+                    &host,
+                    false,
+                    path_and_query,
+                    body_str,
+                    authorization,
+                    &host,
+                    None,
+                )
+                .await;
+        }
+
+        let first_hs_timeout = (call_timeout / 2).min(Duration::from_secs(6));
+        let mut last_err: Option<String> = None;
+
+        if !self.fake_sni.is_empty() {
+            let hs_timeout = if fallback_dialer.is_some() {
+                Some(first_hs_timeout)
+            } else {
+                None
+            };
+            match self
+                .send_http_post_once(
+                    &self.dialer,
+                    url,
+                    &host,
+                    true,
+                    path_and_query,
+                    body_str,
+                    authorization,
+                    &self.fake_sni,
+                    hs_timeout,
+                )
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(e) => last_err = Some(e),
+            }
+        } else if let Some(parent) = parent_domain(&host) {
+            // Try the preferred SNI first; if DPI blocks the API subdomain SNI, automatically fall
+            // back to the parent domain SNI while still verifying the peer certificate strictly
+            // against the real API hostname (`host`).
+            let order: [(&str, bool); 2] = if prefer_parent {
+                [(parent.as_str(), true), (host.as_str(), false)]
+            } else {
+                [(host.as_str(), false), (parent.as_str(), true)]
+            };
+            for (idx, &(sni, is_parent)) in order.iter().enumerate() {
+                let hs_timeout = if idx == 0 || fallback_dialer.is_some() {
+                    Some(first_hs_timeout)
+                } else {
+                    None
+                };
+                match self
+                    .send_http_post_once(
+                        &self.dialer,
+                        url,
+                        &host,
+                        true,
+                        path_and_query,
+                        body_str,
+                        authorization,
+                        sni,
+                        hs_timeout,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        self.state.lock().unwrap().use_parent_sni = is_parent;
+                        return Ok(res);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        } else {
+            let hs_timeout = if fallback_dialer.is_some() {
+                Some(first_hs_timeout)
+            } else {
+                None
+            };
+            match self
+                .send_http_post_once(
+                    &self.dialer,
+                    url,
+                    &host,
+                    true,
+                    path_and_query,
+                    body_str,
+                    authorization,
+                    &host,
+                    hs_timeout,
+                )
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        if let Some(fb) = fallback_dialer {
+            return self
+                .send_http_post_once(
+                    &fb,
+                    url,
+                    &host,
+                    true,
+                    path_and_query,
+                    body_str,
+                    authorization,
+                    &host,
+                    None,
+                )
+                .await
+                .map_err(|fb_err| match last_err {
+                    Some(direct_err) => {
+                        format!("{}; fallback dialer also failed: {}", direct_err, fb_err)
+                    }
+                    None => fb_err,
+                });
+        }
+
+        Err(last_err.unwrap_or_else(|| "API request failed".to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_http_post_once(
+        &self,
+        dialer: &Arc<dyn ContextDialer>,
+        url: &Url,
+        host: &str,
+        use_tls: bool,
+        path_and_query: &str,
+        body_str: &str,
+        authorization: Option<&str>,
+        sni_host: &str,
+        handshake_timeout: Option<Duration>,
+    ) -> Result<(StatusCode, Option<String>, Vec<u8>), String> {
+        let port = url.port().unwrap_or(if use_tls { 443 } else { 80 });
+        let dial_addr = format_host_port(host, port);
+
+        let conn = if let Some(hs_t) = handshake_timeout {
+            tokio::time::timeout(hs_t, dialer.dial(dial_addr))
+                .await
+                .map_err(|_| format!("API dial timeout after {:?}", hs_t))?
+                .map_err(|e| format!("API dial failed: {}", e))?
+        } else {
+            dialer
+                .dial(dial_addr)
+                .await
+                .map_err(|e| format!("API dial failed: {}", e))?
+        };
 
         let host_header = if (use_tls && port == 443) || (!use_tls && port == 80) {
-            host.clone()
+            host.to_string()
         } else {
-            format_host_port(&host, port)
+            format_host_port(host, port)
         };
 
         let cookie_header = {
@@ -615,24 +789,27 @@ impl SeClient {
             .map_err(|e| format!("API request build failed: {}", e))?;
 
         let resp = if use_tls {
-            let sni_host = if self.fake_sni.is_empty() {
-                host.clone()
-            } else {
-                self.fake_sni.clone()
-            };
             // Always verify the server certificate against the real API hostname using `roots`.
             let tls_cfg = build_tls_client_config(
                 self.roots.clone(),
-                Some(&host),
+                Some(host),
                 true,
                 vec![b"http/1.1".to_vec()],
             )?;
-            let server_name = ServerName::try_from(sni_host)
+            let server_name = ServerName::try_from(sni_host.to_string())
                 .map_err(|e| format!("invalid API TLS server name: {}", e))?;
-            let tls = TlsConnector::from(tls_cfg)
-                .connect(server_name, conn)
-                .await
-                .map_err(|e| format!("API TLS handshake failed: {}", e))?;
+            let connector = TlsConnector::from(tls_cfg);
+            let tls = if let Some(hs_t) = handshake_timeout {
+                tokio::time::timeout(hs_t, connector.connect(server_name, conn))
+                    .await
+                    .map_err(|_| format!("API TLS handshake timeout after {:?}", hs_t))?
+                    .map_err(|e| format!("API TLS handshake failed: {}", e))?
+            } else {
+                connector
+                    .connect(server_name, conn)
+                    .await
+                    .map_err(|e| format!("API TLS handshake failed: {}", e))?
+            };
             let io = TokioIo::new(tls);
             let (mut sender, hconn) = hyper::client::conn::http1::handshake(io)
                 .await
@@ -700,6 +877,20 @@ impl SeClient {
 
         Ok((status, www_auth, body_out))
     }
+}
+
+/// Return the parent domain for a 3+ label hostname (e.g. `api2.sec-tunnel.com` -> `sec-tunnel.com`).
+/// Returns `None` for IP literals or 1-2 label hostnames.
+pub fn parent_domain(host: &str) -> Option<String> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 3 || labels.iter().any(|l| l.is_empty()) {
+        return None;
+    }
+    Some(labels[1..].join("."))
 }
 
 fn parse_digest_challenge(header_val: &str) -> Result<DigestChallenge, String> {
@@ -1822,5 +2013,22 @@ mod tests {
         assert!(lines[0].contains("peername=eu0.sec-tunnel.com"));
         assert!(lines[0].contains("sni=www.google.com"));
         assert!(lines[1].starts_with("#proxy https://user1:pass1@77.111.244.67:443?"));
+    }
+
+    #[test]
+    fn test_parent_domain_helper() {
+        assert_eq!(
+            parent_domain("api2.sec-tunnel.com").as_deref(),
+            Some("sec-tunnel.com")
+        );
+        assert_eq!(
+            parent_domain("a.b.sec-tunnel.com.").as_deref(),
+            Some("b.sec-tunnel.com")
+        );
+        assert_eq!(parent_domain("sec-tunnel.com"), None);
+        assert_eq!(parent_domain("localhost"), None);
+        assert_eq!(parent_domain("77.111.247.143"), None);
+        assert_eq!(parent_domain("2001:db8::1"), None);
+        assert_eq!(parent_domain(""), None);
     }
 }

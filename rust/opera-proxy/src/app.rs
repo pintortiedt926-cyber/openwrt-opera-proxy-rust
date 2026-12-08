@@ -16,7 +16,8 @@ use crate::cli::{
 use crate::dialer::{
     basic_auth_header, load_proxy_blacklist, load_proxy_bypass_list, probe_dialer,
     proxy_dialer_from_url, sanitize_fixed_proxy_address, select_server, AuthCallback, BypassDialer,
-    ContextDialer, DirectDialer, FixedDialer, HttpProxyDialer, ResolvingDialer,
+    ContextDialer, DirectDialer, FailoverCallback, FailoverDialer, FixedDialer, HttpProxyDialer,
+    ResolvingDialer,
 };
 use crate::handler::{serve_http_listener, serve_socks5_listener};
 use crate::resolver::{build_root_store, format_host_port, FastResolver};
@@ -472,7 +473,8 @@ where
         }
     }
 
-    let mut handler_dialer: Arc<dyn ContextDialer> = if args.override_proxy_address.is_empty() {
+    let mut failover_pool: Option<FailoverDialer> = None;
+    let upstream_dialer: Arc<dyn ContextDialer> = if args.override_proxy_address.is_empty() {
         let ips = if let Some(ips) = preloaded_ips.take() {
             ips
         } else {
@@ -519,9 +521,9 @@ where
             .map(|ep| make_handler_dialer(ep, ep.net_addr()))
             .collect();
 
-        match select_server(
+        let selected = match select_server(
             args.server_selection,
-            dialers,
+            dialers.clone(),
             &args.server_selection_test_url,
             args.server_selection_dl_limit,
             roots.clone(),
@@ -529,11 +531,66 @@ where
         )
         .await
         {
+            Ok(chosen) => Ok(chosen),
+            Err(primary_err) if args.server_selection == crate::cli::ServerSelection::Fastest => {
+                const FALLBACK_PROBE_URL: &str = "https://speed.cloudflare.com/__down?bytes=4096";
+                main_logger.warning(format_args!(
+                    "Primary server selection probe failed ({}); retrying with fallback probe {}",
+                    primary_err, FALLBACK_PROBE_URL
+                ));
+                let fb_timeout = args
+                    .server_selection_timeout
+                    .min(std::time::Duration::from_secs(12));
+                match select_server(
+                    crate::cli::ServerSelection::Fastest,
+                    dialers.clone(),
+                    FALLBACK_PROBE_URL,
+                    4096,
+                    roots.clone(),
+                    fb_timeout,
+                )
+                .await
+                {
+                    Ok(chosen) => Ok(chosen),
+                    Err(fb_err) => {
+                        main_logger.warning(format_args!(
+                            "Fallback server selection probe also failed ({}); starting with discovered pool for runtime failover.",
+                            fb_err
+                        ));
+                        Ok(dialers[0].clone())
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        };
+
+        match selected {
             Ok(chosen) => {
-                if let Some(addr) = chosen.endpoint_address() {
+                let chosen_addr = chosen.endpoint_address();
+                if let Some(addr) = chosen_addr.as_deref() {
                     main_logger.info(format_args!("Selected endpoint address: {}", addr));
                 }
-                chosen
+                if dialers.len() > 1 {
+                    let mut ordered = Vec::with_capacity(dialers.len());
+                    ordered.push(chosen);
+                    for d in dialers {
+                        if chosen_addr.is_none() || d.endpoint_address() != chosen_addr {
+                            ordered.push(d);
+                        }
+                    }
+                    let fo_log = main_logger.clone();
+                    let fo_cb: FailoverCallback = Arc::new(move |from, to, err| {
+                        fo_log.warning(format_args!(
+                            "Upstream proxy {} failed ({}); failing over to {}",
+                            from, err, to
+                        ));
+                    });
+                    let fo = FailoverDialer::new(ordered, Some(fo_cb));
+                    failover_pool = Some(fo.clone());
+                    Arc::new(fo) as Arc<dyn ContextDialer>
+                } else {
+                    chosen
+                }
             }
             Err(e) => {
                 main_logger.critical(format_args!("Server selection failed: {}", e));
@@ -562,6 +619,12 @@ where
         make_handler_dialer(&dummy, sanitized)
     };
 
+    if args.api_proxy.is_empty() {
+        seclient.set_fallback_dialer(upstream_dialer.clone());
+    }
+
+    let mut handler_dialer: Arc<dyn ContextDialer> = upstream_dialer;
+
     if !args.proxy_bypass.is_empty() {
         match BypassDialer::new(&args.proxy_bypass, direct_dialer, handler_dialer) {
             Ok(b) => handler_dialer = Arc::new(b),
@@ -579,6 +642,13 @@ where
     let refresh_se = seclient.clone();
     let refresh_log = main_logger.clone();
     let refresh_timeout = args.timeout;
+    let refresh_failover = failover_pool.clone();
+    let refresh_discover_enabled = args.discover_csv.is_empty() && failover_pool.is_some();
+    let refresh_country = args.country.clone();
+    let refresh_blacklist = blacklist.clone();
+    let refresh_fake_sni = args.fake_sni.clone();
+    let refresh_roots = roots.clone();
+    let refresh_base_dialer = base_dialer.clone();
     let refresh_handle = spawn_refresh_ticker(
         args.refresh,
         args.refresh_retry,
@@ -586,6 +656,12 @@ where
         Arc::new(move || {
             let se = refresh_se.clone();
             let log = refresh_log.clone();
+            let fo = refresh_failover.clone();
+            let country = refresh_country.clone();
+            let bl = refresh_blacklist.clone();
+            let fake_sni = refresh_fake_sni.clone();
+            let roots_bg = refresh_roots.clone();
+            let base_bg = refresh_base_dialer.clone();
             async move {
                 log.info(format_args!("Refreshing login..."));
                 if let Err(e) = se.login(refresh_timeout).await {
@@ -599,6 +675,49 @@ where
                     return Err(e);
                 }
                 log.info(format_args!("Device password refreshed."));
+                if refresh_discover_enabled {
+                    if let Some(failover) = fo {
+                        let requested_geo = format!("\"{}\",,", country);
+                        match se.discover(&requested_geo, refresh_timeout).await {
+                            Ok(entries) => {
+                                let (filtered, _blocked) =
+                                    filter_blacklisted_proxy_entries(entries, &bl);
+                                if !filtered.is_empty() {
+                                    let new_dialers: Vec<Arc<dyn ContextDialer>> = filtered
+                                        .iter()
+                                        .map(|ep| {
+                                            let se_auth = se.clone();
+                                            let auth_cb: AuthCallback = Arc::new(move || {
+                                                let (l, p) = se_auth.get_proxy_credentials();
+                                                Ok(basic_auth_header(&l, &p))
+                                            });
+                                            Arc::new(HttpProxyDialer::new(
+                                                ep.net_addr(),
+                                                proxy_tls_server_name(ep),
+                                                fake_sni.clone(),
+                                                Some(auth_cb),
+                                                roots_bg.clone(),
+                                                base_bg.clone(),
+                                            ))
+                                                as Arc<dyn ContextDialer>
+                                        })
+                                        .collect();
+                                    log.info(format_args!(
+                                        "Refreshed upstream endpoint pool: {:?}",
+                                        proxy_endpoint_addrs(&filtered)
+                                    ));
+                                    failover.update_endpoints(new_dialers);
+                                }
+                            }
+                            Err(e) => {
+                                log.warning(format_args!(
+                                    "Background endpoint discover refresh failed: {}",
+                                    e
+                                ));
+                            }
+                        }
+                    }
+                }
                 Ok(())
             }
         }),

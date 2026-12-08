@@ -1,0 +1,8 @@
+5ce208551c2ff1b65ea5524af1f4f4aa84d8eda86ee5e49d02c1fe321fa71e99  luci-app-opera-proxy_1.1-2_all.ipk
+c31f7472359bfc9f2b63f3c0f34abc2cdf20a40c9ecdbad06116d14ac1b4f329  luci-app-opera-proxy-1.1-r2-v25.12.apk
+515bc84ad28e22897bbb8216923e4d92694d776ce80396c10c6b25a0467aa5e1  opera-proxy-1.33.0-aarch64_cortex-a53-v23.05.ipk
+515bc84ad28e22897bbb8216923e4d92694d776ce80396c10c6b25a0467aa5e1  opera-proxy-1.33.0-aarch64_cortex-a53-v24.10.ipk
+c7d5de4147faebb3853a2f6cd55bfb3397bcab30908fe098e91bceaf3a3ba4be  opera-proxy-1.33.0-aarch64_cortex-a53-v25.12.apk
+574394a482c7102ba85f18e35eba18cc0676566b6ad888a310185f2769c9d358  opera-proxy-1.33.0-mipsel_24kc-v23.05.ipk
+574394a482c7102ba85f18e35eba18cc0676566b6ad888a310185f2769c9d358  opera-proxy-1.33.0-mipsel_24kc-v24.10.ipk
+3f4292799e78959325fbc8a8618f672c2bb7fbc2b6cfee76c8ef8a3923ee1755  opera-proxy-1.33.0-mipsel_24kc-v25.12.apk
