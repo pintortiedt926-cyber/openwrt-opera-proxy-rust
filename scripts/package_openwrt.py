@@ -229,16 +229,161 @@ def build_apk(
     out_path.write_bytes(ctrl_gz + data_gz)
 
 
+def build_luci_ipk(repo_root: Path, version: str, release: str, out_path: Path) -> None:
+    mtime = int(time.time())
+    luci_dir = repo_root / "luci-app-opera-proxy"
+    rpcd = _read_lf_text(luci_dir / "root" / "usr" / "libexec" / "rpcd" / "luci.opera-proxy")
+    acl = _read_lf_text(luci_dir / "root" / "usr" / "share" / "rpcd" / "acl.d" / "luci-app-opera-proxy.json")
+    menu = _read_lf_text(luci_dir / "root" / "usr" / "share" / "luci" / "menu.d" / "luci-app-opera-proxy.json")
+    view_js = _read_lf_text(luci_dir / "htdocs" / "luci-static" / "resources" / "view" / "opera-proxy.js")
+
+    data_tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=data_tar_buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        for d in [
+            "./usr",
+            "./usr/libexec",
+            "./usr/libexec/rpcd",
+            "./usr/share",
+            "./usr/share/rpcd",
+            "./usr/share/rpcd/acl.d",
+            "./usr/share/luci",
+            "./usr/share/luci/menu.d",
+            "./www",
+            "./www/luci-static",
+            "./www/luci-static/resources",
+            "./www/luci-static/resources/view",
+        ]:
+            _add_dir_to_tar(tf, d, mtime)
+        _add_bytes_to_tar(tf, "./usr/libexec/rpcd/luci.opera-proxy", rpcd, 0o755, mtime)
+        _add_bytes_to_tar(tf, "./usr/share/rpcd/acl.d/luci-app-opera-proxy.json", acl, 0o644, mtime)
+        _add_bytes_to_tar(tf, "./usr/share/luci/menu.d/luci-app-opera-proxy.json", menu, 0o644, mtime)
+        _add_bytes_to_tar(tf, "./www/luci-static/resources/view/opera-proxy.js", view_js, 0o644, mtime)
+    data_tar_gz = _gzip_bytes(data_tar_buf.getvalue(), mtime)
+
+    installed_size_kb = (len(rpcd) + len(acl) + len(menu) + len(view_js) + 1023) // 1024
+    control_text = (
+        f"Package: luci-app-opera-proxy\n"
+        f"Version: {version}-{release}\n"
+        f"Depends: libc, opera-proxy, rpcd, luci-base, curl\n"
+        f"Source: luci-app-opera-proxy\n"
+        f"License: MIT\n"
+        f"Section: luci\n"
+        f"Maintainer: recrumptor@gmail.com\n"
+        f"Architecture: all\n"
+        f"Installed-Size: {installed_size_kb}\n"
+        f"Description: LuCI support for opera-proxy (multi-instance)\n"
+    ).encode("utf-8")
+    postinst_text = (
+        "#!/bin/sh\n"
+        "[ -n \"${IPKG_INSTROOT}\" ] || {\n"
+        "\trm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null\n"
+        "\t/etc/init.d/rpcd restart 2>/dev/null\n"
+        "\texit 0\n"
+        "}\n"
+        "exit 0\n"
+    ).encode("utf-8")
+
+    ctrl_tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=ctrl_tar_buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        _add_bytes_to_tar(tf, "./control", control_text, 0o644, mtime)
+        _add_bytes_to_tar(tf, "./postinst", postinst_text, 0o755, mtime)
+    ctrl_tar_gz = _gzip_bytes(ctrl_tar_buf.getvalue(), mtime)
+
+    outer_tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=outer_tar_buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        _add_bytes_to_tar(tf, "./debian-binary", b"2.0\n", 0o644, mtime)
+        _add_bytes_to_tar(tf, "./data.tar.gz", data_tar_gz, 0o644, mtime)
+        _add_bytes_to_tar(tf, "./control.tar.gz", ctrl_tar_gz, 0o644, mtime)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(_gzip_bytes(outer_tar_buf.getvalue(), mtime))
+
+
+def build_luci_apk(repo_root: Path, version: str, release: str, out_path: Path) -> None:
+    mtime = int(time.time())
+    luci_dir = repo_root / "luci-app-opera-proxy"
+    rpcd = _read_lf_text(luci_dir / "root" / "usr" / "libexec" / "rpcd" / "luci.opera-proxy")
+    acl = _read_lf_text(luci_dir / "root" / "usr" / "share" / "rpcd" / "acl.d" / "luci-app-opera-proxy.json")
+    menu = _read_lf_text(luci_dir / "root" / "usr" / "share" / "luci" / "menu.d" / "luci-app-opera-proxy.json")
+    view_js = _read_lf_text(luci_dir / "htdocs" / "luci-static" / "resources" / "view" / "opera-proxy.js")
+
+    data_buf = io.BytesIO()
+    with tarfile.open(fileobj=data_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for d in [
+            "usr",
+            "usr/libexec",
+            "usr/libexec/rpcd",
+            "usr/share",
+            "usr/share/rpcd",
+            "usr/share/rpcd/acl.d",
+            "usr/share/luci",
+            "usr/share/luci/menu.d",
+            "www",
+            "www/luci-static",
+            "www/luci-static/resources",
+            "www/luci-static/resources/view",
+        ]:
+            _add_dir_to_tar(tf, d, mtime)
+        _add_bytes_to_tar(tf, "usr/libexec/rpcd/luci.opera-proxy", rpcd, 0o755, mtime, with_apk_sha1=True)
+        _add_bytes_to_tar(tf, "usr/share/rpcd/acl.d/luci-app-opera-proxy.json", acl, 0o644, mtime, with_apk_sha1=True)
+        _add_bytes_to_tar(tf, "usr/share/luci/menu.d/luci-app-opera-proxy.json", menu, 0o644, mtime, with_apk_sha1=True)
+        _add_bytes_to_tar(tf, "www/luci-static/resources/view/opera-proxy.js", view_js, 0o644, mtime, with_apk_sha1=True)
+    data_gz = _gzip_bytes(data_buf.getvalue(), mtime)
+    datahash = hashlib.sha256(data_gz).hexdigest()
+
+    total_size = len(rpcd) + len(acl) + len(menu) + len(view_js)
+    pkginfo = (
+        f"pkgname = luci-app-opera-proxy\n"
+        f"pkgver = {version}-r{release}\n"
+        f"pkgdesc = LuCI support for opera-proxy (multi-instance)\n"
+        f"url = https://github.com/pintortiedt926-cyber/openwrt-opera-proxy-rust\n"
+        f"builddate = {mtime}\n"
+        f"packager = openwrt-opera-proxy-rust\n"
+        f"size = {total_size}\n"
+        f"arch = noarch\n"
+        f"origin = luci-app-opera-proxy\n"
+        f"maintainer = recrumptor@gmail.com\n"
+        f"license = MIT\n"
+        f"depend = opera-proxy\n"
+        f"depend = rpcd\n"
+        f"depend = luci-base\n"
+        f"depend = curl\n"
+        f"datahash = {datahash}\n"
+    ).encode("utf-8")
+
+    ctrl_buf = io.BytesIO()
+    with tarfile.open(fileobj=ctrl_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        _add_bytes_to_tar(tf, ".PKGINFO", pkginfo, 0o644, mtime)
+    entry_blocks = 512 + ((len(pkginfo) + 511) // 512) * 512
+    ctrl_gz = _gzip_bytes(ctrl_buf.getvalue()[:entry_blocks], mtime)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(ctrl_gz + data_gz)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--package", choices=["opera-proxy", "luci"], default="opera-proxy")
     parser.add_argument("--repo-root", required=True, type=Path)
-    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--binary", type=Path)
     parser.add_argument("--arch", choices=["aarch64_cortex-a53", "mipsel_24kc"], default="aarch64_cortex-a53")
     parser.add_argument("--version", default="1.32.0")
     parser.add_argument("--release", default="1")
     parser.add_argument("--format", choices=["ipk", "apk"], default="ipk")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+
+    if args.package == "luci":
+        if args.format == "ipk":
+            build_luci_ipk(args.repo_root, args.version, args.release, args.output)
+            print(f"Built LuCI .ipk (all): {args.output} ({args.output.stat().st_size} bytes)")
+        else:
+            build_luci_apk(args.repo_root, args.version, args.release, args.output)
+            print(f"Built LuCI OpenWrt 25.12 .apk (noarch): {args.output} ({args.output.stat().st_size} bytes)")
+        return 0
+
+    if not args.binary:
+        parser.error("--binary is required for --package opera-proxy")
 
     info = validate_elf(args.binary, args.arch)
     print(f"ELF validation PASS: {info}")

@@ -609,27 +609,48 @@ impl SeClient {
         let mut last_err: Option<String> = None;
 
         if !self.fake_sni.is_empty() {
-            let hs_timeout = if fallback_dialer.is_some() {
-                Some(first_hs_timeout)
+            let parent = parent_domain(&host);
+            let mut candidates: Vec<(&str, bool)> = Vec::with_capacity(2);
+            if prefer_parent {
+                if let Some(ref p) = parent {
+                    candidates.push((p.as_str(), true));
+                }
+                candidates.push((self.fake_sni.as_str(), false));
             } else {
-                None
-            };
-            match self
-                .send_http_post_once(
-                    &self.dialer,
-                    url,
-                    &host,
-                    true,
-                    path_and_query,
-                    body_str,
-                    authorization,
-                    &self.fake_sni,
-                    hs_timeout,
-                )
-                .await
-            {
-                Ok(res) => return Ok(res),
-                Err(e) => last_err = Some(e),
+                candidates.push((self.fake_sni.as_str(), false));
+                if let Some(ref p) = parent {
+                    if !p.eq_ignore_ascii_case(&self.fake_sni) {
+                        candidates.push((p.as_str(), true));
+                    }
+                }
+            }
+            for (idx, &(sni, is_parent)) in candidates.iter().enumerate() {
+                let has_more = idx + 1 < candidates.len() || fallback_dialer.is_some();
+                let hs_timeout = if has_more {
+                    Some(first_hs_timeout)
+                } else {
+                    None
+                };
+                match self
+                    .send_http_post_once(
+                        &self.dialer,
+                        url,
+                        &host,
+                        true,
+                        path_and_query,
+                        body_str,
+                        authorization,
+                        sni,
+                        hs_timeout,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        self.state.lock().unwrap().use_parent_sni = is_parent;
+                        return Ok(res);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
             }
         } else if let Some(parent) = parent_domain(&host) {
             // Try the preferred SNI first; if DPI blocks the API subdomain SNI, automatically fall

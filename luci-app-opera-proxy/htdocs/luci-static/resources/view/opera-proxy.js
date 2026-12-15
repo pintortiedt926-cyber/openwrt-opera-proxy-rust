@@ -92,7 +92,16 @@ var TAB_CSS = '.op-tab-dot{width:8px;height:8px;border-radius:50%;background:#e7
 	'padding:4px 8px;border-radius:6px;background:rgba(128,128,128,.12)}' +
 	'.op-adv-group-header:hover{background:rgba(128,128,128,.22)}' +
 	'.op-adv-group-count{opacity:.6;font-weight:400;margin-left:4px}' +
-	'.op-adv-group-body{padding-left:10px;border-left:2px solid rgba(128,128,128,.22);margin-left:4px}';
+	'.op-adv-group-body{padding-left:10px;border-left:2px solid rgba(128,128,128,.22);margin-left:4px}' +
+	// Multi-site proxy test results card.
+	'.op-test-box{margin:8px 0 12px;padding:10px 14px;background:rgba(128,128,128,.09);' +
+	'border:1px solid rgba(128,128,128,.22);border-radius:10px;max-width:460px}' +
+	'.op-test-summary{font-weight:600;margin-bottom:4px}' +
+	'.op-test-meta{font-size:.88em;opacity:.8;margin-bottom:8px;word-break:break-all}' +
+	'.op-test-table{width:100%;border-collapse:collapse;font-size:.92em;font-variant-numeric:tabular-nums}' +
+	'.op-test-table th,.op-test-table td{padding:3px 8px;border-top:1px solid rgba(128,128,128,.18);text-align:left}' +
+	'.op-test-table thead th{border-top:none;opacity:.7;font-weight:600;padding-bottom:5px}' +
+	'.op-test-table th:last-child,.op-test-table td:last-child{text-align:right}';
 // (Right-side move checkboxes were removed: section placement is now
 // value-driven — a field surfaces to the main form when it has a saved value.)
 
@@ -441,8 +450,11 @@ function renderInstance(inst, idx) {
 	var btnStart = E('button', { 'class': 'cbi-button cbi-button-positive op-act-btn' }, 'Start');
 	var btnStop = E('button', { 'class': 'cbi-button cbi-button-negative op-act-btn' }, 'Stop');
 	var btnTest = E('button', { 'class': 'cbi-button cbi-button-action op-act-btn' }, 'Test proxy');
+	var isRunning = !!inst.running;
+	var testing = false;
 
 	function refreshStatus(i) {
+		isRunning = !!i.running;
 		// Prefer the daemon's real uptime; fall back to the client-side stamp.
 		if (i.running) {
 			if (!START_TS[inst.name]) START_TS[inst.name] = Date.now();
@@ -468,7 +480,7 @@ function renderInstance(inst, idx) {
 		]);
 		btnStart.disabled = !!i.running;
 		btnStop.disabled = !i.running;
-		btnTest.disabled = !i.running;
+		btnTest.disabled = !i.running || testing;
 	}
 
 	refreshStatus(inst);
@@ -476,6 +488,7 @@ function renderInstance(inst, idx) {
 	var btnRestart = E('button', { 'class': 'cbi-button op-act-btn' }, 'Restart');
 	var btnSave = E('button', { 'class': 'cbi-button cbi-button-save' }, 'Save & apply');
 	var lastAction = E('span', { 'class': 'cbi-value-description' }, '');
+	var testResultBox = E('div', { 'class': 'op-test-box', style: 'display:none' });
 
 	btnStart.addEventListener('click', function () { if (!btnStart.disabled) runAction(inst.name, 'start'); });
 	btnStop.addEventListener('click', function () { if (!btnStop.disabled) runAction(inst.name, 'stop'); });
@@ -483,6 +496,7 @@ function renderInstance(inst, idx) {
 	btnTest.addEventListener('click', function () { if (!btnTest.disabled) runTest(inst.name); });
 
 	function runAction(name, action) {
+		testResultBox.style.display = 'none';
 		lastAction.textContent = 'Running ' + action + '...';
 		callAction(name, action).then(function (res) {
 			lastAction.textContent = 'Last action completed: ' + action + (res && res.success === false ? ' (failed)' : '');
@@ -491,15 +505,73 @@ function renderInstance(inst, idx) {
 	}
 
 	function runTest(name) {
-		lastAction.textContent = 'Testing proxy...';
+		testing = true;
+		btnTest.disabled = true;
+		testResultBox.style.display = 'none';
+		lastAction.textContent = 'Testing proxy (8 sites in parallel)...';
 		callTest(name).then(function (res) {
-			var via = res && res.proxy_url ? (' via ' + res.proxy_url) : '';
-			if (res && res.success) {
-				lastAction.textContent = 'Test OK (HTTP ' + res.http_code + ', ' + parseFloat(res.time_total).toFixed(2) + 's)' + via +
+			testing = false;
+			btnTest.disabled = !isRunning;
+			var via = res && res.proxy_url ? ('via ' + res.proxy_url) : '';
+			if (res && Array.isArray(res.sites) && res.sites.length > 0) {
+				var passed = Number(res.passed || 0);
+				var total = Number(res.total || res.sites.length);
+				var st = res.status || (passed === total ? 'working' : (passed > 0 ? 'partial' : 'failed'));
+				var icon, label, color;
+				if (st === 'working') {
+					icon = '🟢 ';
+					label = 'Proxy working (' + passed + '/' + total + ')';
+					color = '#2ecc71';
+				} else if (st === 'partial') {
+					icon = '🟡 ';
+					label = 'Proxy partially working (' + passed + '/' + total + ')';
+					color = '#f39c12';
+				} else {
+					icon = '🔴 ';
+					label = 'Proxy failed (' + passed + '/' + total + ')';
+					color = '#e74c3c';
+				}
+
+				var rows = res.sites.map(function (s) {
+					var t = parseFloat(s.time_total);
+					var tStr = isNaN(t) ? '–' : (t.toFixed(1) + ' s');
+					var codeStr = (s.ok ? '✅ ' : '❌ ') + (s.http_code || '000');
+					return E('tr', {}, [
+						E('td', {}, s.name || ''),
+						E('td', {}, codeStr),
+						E('td', {}, tStr)
+					]);
+				});
+
+				var ipText = 'External IP: ' + (res.external_ip ? res.external_ip : 'not detected');
+				var metaText = via ? (ipText + ' · ' + via) : ipText;
+
+				dom.content(testResultBox, [
+					E('div', { 'class': 'op-test-summary', style: 'color:' + color }, icon + label),
+					E('div', { 'class': 'op-test-meta' }, metaText),
+					E('table', { 'class': 'op-test-table' }, [
+						E('thead', {}, E('tr', {}, [
+							E('th', {}, 'Site'),
+							E('th', {}, 'HTTP'),
+							E('th', {}, 'Time')
+						])),
+						E('tbody', {}, rows)
+					])
+				]);
+				lastAction.textContent = '';
+				testResultBox.style.display = '';
+			} else if (res && res.success) {
+				lastAction.textContent = 'Test OK (HTTP ' + res.http_code + ', ' + parseFloat(res.time_total).toFixed(2) + 's)' +
+					(via ? (' ' + via) : '') +
 					(res.external_ip ? ' · external IP: ' + res.external_ip : ' · external IP: not detected');
 			} else {
-				lastAction.textContent = 'Test failed' + (res && res.http_code ? ' (HTTP ' + res.http_code + ')' : '') + via;
+				lastAction.textContent = 'Test failed' + (res && res.http_code ? ' (HTTP ' + res.http_code + ')' : '') +
+					(via ? (' ' + via) : '') + (res && res.error ? (' · ' + res.error) : '');
 			}
+		}, function (err) {
+			testing = false;
+			btnTest.disabled = !isRunning;
+			lastAction.textContent = 'Test failed: ' + (err && err.message ? err.message : String(err));
 		});
 	}
 
@@ -623,6 +695,7 @@ function renderInstance(inst, idx) {
 			E('div', { 'class': 'cbi-value-field' }, [ btnStart, ' ', btnStop, ' ', btnRestart, ' ', btnTest ])
 		]),
 		lastAction,
+		testResultBox,
 		E('h4', {}, 'Configuration'),
 		form,
 		E('div', { 'class': 'cbi-page-actions' }, [ btnSave ])

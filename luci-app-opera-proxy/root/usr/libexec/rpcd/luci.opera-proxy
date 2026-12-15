@@ -163,7 +163,9 @@ method_action() {
 }
 
 method_test_proxy() {
-	local name args listen socks proxy_url code time
+	local name args listen socks proxy_url tmpdir
+	local passed=0 total=8 status first_code="" first_time=""
+	local i sname smethod surl line code time ok ext_ip
 
 	json_load "$(cat)"
 	json_get_var name name
@@ -190,31 +192,104 @@ method_test_proxy() {
 		proxy_url="http://$listen"
 	fi
 
-	set -- $(curl -s -o /dev/null -m 10 -w '%{http_code} %{time_total}' \
-		-x "$proxy_url" "https://www.google.com/generate_204" 2>/dev/null)
-	code="$1"; time="$2"
+	tmpdir="/tmp/opera-proxy-test.$$"
+	mkdir -p "$tmpdir"
 
-	ext_ip=""
-	if [ "$code" = "204" ] || [ "$code" = "200" ]; then
-		# Ask a few "what is my IP" services through the proxy; the first
-		# plausible answer (only hex digits, dots, colons) wins.
+	# Run lightweight probes against 8 independent sites in parallel (max 10s total).
+	probe_site() {
+		local idx="$1" method="$2" url="$3" head_flag=""
+		[ "$method" = "HEAD" ] && head_flag="-I"
+		curl -s $head_flag -o /dev/null -m 10 --connect-timeout 10 \
+			-A "Mozilla/5.0" -w '%{http_code} %{time_total}' \
+			-x "$proxy_url" "$url" > "$tmpdir/$idx" 2>/dev/null
+	}
+
+	probe_site 1 GET  "https://www.google.com/generate_204" &
+	probe_site 2 GET  "https://www.youtube.com/generate_204" &
+	probe_site 3 GET  "https://cp.cloudflare.com/generate_204" &
+	probe_site 4 GET  "http://www.msftconnecttest.com/connecttest.txt" &
+	probe_site 5 HEAD "https://en.wikipedia.org/robots.txt" &
+	probe_site 6 HEAD "https://github.com/robots.txt" &
+	probe_site 7 HEAD "https://www.amazon.com/favicon.ico" &
+	probe_site 8 GET  "https://captive.apple.com/hotspot-detect.html" &
+
+	# Detect external IP in parallel (bounded to ~9s total across 3 endpoints).
+	(
+		ip=""
 		for u in "https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com"; do
-			ext_ip=$(curl -s -m 4 -x "$proxy_url" "$u" 2>/dev/null | head -n1 | tr -d ' \r\n')
-			case "$ext_ip" in
-				''|*[!0-9a-fA-F:.]*) ext_ip="" ;;
+			ip=$(curl -s -m 3 --connect-timeout 3 -x "$proxy_url" "$u" 2>/dev/null | head -n1 | tr -d ' \r\n')
+			case "$ip" in
+				''|*[!0-9a-fA-F:.]*) ip="" ;;
 				*) break ;;
 			esac
 		done
-	fi
+		printf '%s' "$ip" > "$tmpdir/ext_ip"
+	) &
+
+	wait
+
+	ext_ip=$(cat "$tmpdir/ext_ip" 2>/dev/null)
 
 	json_init
-	if [ "$code" = "204" ] || [ "$code" = "200" ]; then
+	json_add_array sites
+	for i in 1 2 3 4 5 6 7 8; do
+		case "$i" in
+			1) sname="Google" ;;
+			2) sname="YouTube" ;;
+			3) sname="Cloudflare" ;;
+			4) sname="Microsoft" ;;
+			5) sname="Wikipedia" ;;
+			6) sname="GitHub" ;;
+			7) sname="Amazon" ;;
+			8) sname="Apple" ;;
+		esac
+		line=$(cat "$tmpdir/$i" 2>/dev/null)
+		set -- $line
+		code="${1:-000}"
+		time="${2:-0}"
+		case "$code" in
+			2[0-9][0-9]|3[0-9][0-9])
+				ok=1
+				passed=$((passed + 1))
+				if [ -z "$first_code" ]; then
+					first_code="$code"
+					first_time="$time"
+				fi
+				;;
+			*)
+				ok=0
+				;;
+		esac
+		json_add_object ""
+		json_add_string name "$sname"
+		json_add_boolean ok "$ok"
+		json_add_string http_code "$code"
+		json_add_string time_total "$time"
+		json_close_object
+	done
+	json_close_array
+
+	rm -rf "$tmpdir"
+
+	if [ "$passed" -eq "$total" ]; then
+		status="working"
+	elif [ "$passed" -gt 0 ]; then
+		status="partial"
+	else
+		status="failed"
+		ext_ip=""
+	fi
+
+	if [ "$passed" -gt 0 ]; then
 		json_add_boolean success 1
 	else
 		json_add_boolean success 0
 	fi
-	json_add_string http_code "${code:-0}"
-	json_add_string time_total "${time:-0}"
+	json_add_string status "$status"
+	json_add_int passed "$passed"
+	json_add_int total "$total"
+	json_add_string http_code "${first_code:-000}"
+	json_add_string time_total "${first_time:-0}"
 	json_add_string proxy_url "$proxy_url"
 	json_add_string external_ip "$ext_ip"
 	json_dump
